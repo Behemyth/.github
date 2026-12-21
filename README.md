@@ -10,8 +10,8 @@ native matrix starts when preflight succeeds, without waiting for `fast`.
 The `ci-result` job is the stable aggregate status to require in branch protection.
 It requires fast checks, preflight, and every native lane to succeed.
 
-Callers trigger on `pull_request` and `merge_group`, with optional
-single-identity `workflow_dispatch`, read-only permissions, and cancellation of
+Callers trigger on `pull_request` and `merge_group`, with manual
+full-matrix or single-identity `workflow_dispatch`, read-only permissions, and cancellation of
 superseded runs only for pull requests. Do not add push or scheduled checks.
 This iteration is fork-only: callers pin a `Behemyth/.github` commit and read the identity table from `Behemyth/configuration`.
 Publish both before publishing callers that reference them.
@@ -26,16 +26,18 @@ GitHub validates submitted workflows; no separate command-line workflow lint gat
 | --- | --- |
 | `fast-command` | Required cheap checks that gate the aggregate result, not native startup. |
 | `fast-install` / `fast-uses-cmake` | Dependency install command and whether the fast job needs the pinned CMake. |
-| `native-identities` | JSON array of unique canonical identity names. Leave it empty to run every identity in the canonical table. The shared registry supplies the runner and tool availability. |
-| `native-mode` | `cmake` executes the committed multi-config workflow steps and configures every single-config preset; `command` runs the caller's project-wide native command. |
+| `native-identities` | For command mode, a JSON array of unique canonical identity names; empty selects all. CMake full checks always select every catalog identity. |
+| `native-mode` | `cmake` executes each mapped single-config workflow; `command` runs the caller's project-wide native command. |
 | `native-install` / `native-prepare` / `native-command` | Native Python installation, explicit CMake dependency preparation, and the command-mode test command. |
-| `targeted` / `target-identity` | Restrict a manual development check to one selected identity. Give this caller job a different name from the required full check. Targeted checks are rejected for other event types. |
+| `targeted` / `target-identity` | Restrict a manual development check to one selected identity. Give every manual caller job a different name from the required integration check. Targeted checks are rejected for other event types. |
 | `configuration-repository` / `configuration-ref` | Public configuration fork and the branch, tag, or commit containing the canonical identity table. With no ref, preflight uses the template revision in the caller's `.copier-answers.yml` and requires that file to name the same repository. |
 | `cmake-version` | Exact Kitware release, verified against a pinned SHA-256 and exported only as `CMAKE_BINARY`. |
 | `llvm-version` | Upstream LLVM major for `llvm-libcxx` lanes, exported as `LLVM_ROOT`. Ubuntu uses apt.llvm.org. macOS uses Homebrew's `llvm@<major>` when it exists, otherwise `llvm`, and fails if the major differs. |
 | `python-version` / `fast-runner` | Python for PDM and the fast job runner. |
 
-Preflight renders the canonical identity table, checks registry parity, and verifies that a CMake caller's committed table matches it before selecting a runner.
+Preflight reads the canonical JSON catalog at the adopted revision, checks registry
+parity, and verifies that a CMake caller's committed catalog matches it before
+selecting a runner.
 Each native lane verifies its runner and compiler against the selected identity.
 Every native lane gets an isolated `CONAN_HOME`; `llvm-libcxx` lanes receive explicit Clang/libc++ Conan profiles.
 Each lane restores its Conan package cache. Pull-request and manual runs save
@@ -104,15 +106,16 @@ same prerequisites from the project's Porringer manifest instead.
 The CI adapter reads the identity's committed workflow steps and executes the
 same configure, build, and test presets. It keeps going through independent
 configurations after failures and passes `-k 0` to Ninja. Tests whose build
-failed are explicitly skipped; later configurations and all single-config
-configure checks still run. Any failure makes the lane fail.
+failed are explicitly skipped; later configurations still run. Any failure makes
+the lane fail.
 
 CMake 4.4+ supports `--presets-file`. The pinned CMake uses that feature for a
 CI-only test overlay which inherits the project's test filters, disables
 stop-on-first-failure and verbose/debug output, and writes JUnit XML. Neither
 committed presets nor `CMakeUserPresets.json` are edited. Local workflow
-behavior is unchanged. The adapter requires literal preset include paths and
-rejects unsupported includes instead of guessing at their expansion.
+behavior is unchanged. The adapter supports literal paths and the
+`${hostSystemName}` and `${sourceDir}` include macros. It rejects other
+includes instead of guessing at their expansion.
 
 Windows lanes create a temporary ReFS Dev Drive, copy the checkout to it, and
 run commands there with `CONAN_HOME` on the same drive. Only GitHub-hosted CI

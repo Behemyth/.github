@@ -95,6 +95,17 @@ class NativeCheckTests(TemporaryProject):
             self.assertEqual(cancelled["status"], "cancelled")
         self.assertTrue((self.output / "diagnostics.sarif").exists())
 
+    def test_preparation_failure_still_reports_mapped_reproduction(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = native_check.report(
+                self.source, self.output, "probe", "msvc", "failure",
+                {"prepare": {"outcome": "failure"}}, cmake_presets=["custom-debug", "custom-release"],
+            )
+        self.assertEqual(result["reproduction"]["environment"], {"CPPYTHON_IDENTITY": "probe"})
+        self.assertEqual(result["reproduction"]["commands"], [
+            "pdm run prepare", "cmake --workflow --preset custom-debug", "cmake --workflow --preset custom-release",
+        ])
+
     def test_command_success_schema_and_skipped_execution_are_explicit(self):
         with contextlib.redirect_stdout(io.StringIO()):
             native_check.run_stage(
@@ -146,32 +157,29 @@ class NativeCheckTests(TemporaryProject):
 class CMakeExecutionTests(TemporaryProject):
     def create_project(self, commands):
         identity = "probe"
-        configure = [{
-            "name": identity, "generator": "Ninja Multi-Config",
-            "binaryDir": "${sourceDir}/build/multi",
-            "cacheVariables": {"CMAKE_CONFIGURATION_TYPES": "Debug;Release"},
-        }]
-        builds, tests, steps = [], [], [{"type": "configure", "name": identity}]
+        configure, builds, tests, workflows = [], [], [], []
         for configuration in ("Debug", "Release"):
             suffix = configuration.lower()
-            name = f"{identity}-multi-{suffix}"
+            name = f"selected-{suffix}"
             configure.append({
-                "name": f"{identity}-{suffix}", "generator": "Ninja",
+                "name": name, "generator": "Ninja",
                 "binaryDir": f"${{sourceDir}}/build/{suffix}",
-                "cacheVariables": {"CMAKE_BUILD_TYPE": configuration},
+                "cacheVariables": {"CMAKE_BUILD_TYPE": configuration, "SYNODIC_BUILD_IDENTITY": identity},
             })
-            builds.append({"name": name, "configurePreset": identity, "configuration": configuration})
+            builds.append({"name": name, "configurePreset": name})
             tests.append({
-                "name": name, "configurePreset": identity, "configuration": configuration,
+                "name": name, "configurePreset": name,
                 "output": {"debug": True, "verbosity": "verbose"},
                 "execution": {"stopOnFailure": True},
                 "filter": {"exclude": {"label": "benchmark"}},
             })
-            steps += [{"type": "build", "name": name}, {"type": "test", "name": name}]
+            workflows.append({"name": name, "steps": [
+                {"type": kind, "name": name} for kind in ("configure", "build", "test")
+            ]})
         document = {
             "version": 10, "configurePresets": configure,
             "buildPresets": builds, "testPresets": tests,
-            "workflowPresets": [{"name": identity, "steps": steps}],
+            "workflowPresets": workflows,
         }
         self.presets_text = json.dumps(document, indent=2)
         (self.source / "CMakePresets.json").write_text(self.presets_text)
@@ -182,13 +190,16 @@ class CMakeExecutionTests(TemporaryProject):
     def execute(self):
         with contextlib.redirect_stdout(io.StringIO()):
             result = native_check.run_cmake(
-                self.source, self.output, "probe", ["debug", "release"], Path(shutil.which("cmake")),
+                self.source, self.output, "probe", [
+                    {"configuration": configuration, "preset": f"selected-{configuration.lower()}"}
+                    for configuration in ("Debug", "Release")
+                ], Path(shutil.which("cmake")),
             )
         self.assertEqual((self.source / "CMakePresets.json").read_text(), self.presets_text)
         self.assertFalse((self.source / "CMakeUserPresets.json").exists())
         return result
 
-    def test_success_only_builds_multi_config_and_preserves_filters(self):
+    def test_success_builds_each_configuration_and_preserves_filters(self):
         self.create_project(
             'add_custom_target(probe ALL COMMAND "${CMAKE_COMMAND}" -E touch built-$<CONFIG>.txt)\n'
             'add_test(NAME good COMMAND "${CMAKE_COMMAND}" -E true)\n'
@@ -197,10 +208,9 @@ class CMakeExecutionTests(TemporaryProject):
         )
         self.assertEqual(self.execute(), 0)
         for configuration in ("Debug", "Release"):
-            self.assertTrue((self.source / "build" / "multi" / f"built-{configuration}.txt").exists())
             single = self.source / "build" / configuration.lower()
             self.assertTrue((single / "CMakeCache.txt").exists())
-            self.assertFalse((single / f"built-{configuration}.txt").exists())
+            self.assertTrue((single / f"built-{configuration}.txt").exists())
         for junit in self.output.glob("junit-*.xml"):
             tree = ET.parse(junit)
             self.assertEqual(len(tree.findall(".//testcase")), 1)
@@ -218,7 +228,7 @@ class CMakeExecutionTests(TemporaryProject):
             self.assertEqual(len(tree.findall(".//testcase")), 2)
             self.assertEqual(len(tree.findall(".//failure")), 2)
         self.assertEqual(len(list(self.output.glob("junit-*.xml"))), 2)
-        log = (self.output / "test-probe-multi-debug.log").read_text()
+        log = (self.output / "test-selected-debug.log").read_text()
         self.assertNotIn("Test command:", log)
 
     def test_build_failures_collect_independent_targets_and_next_configuration(self):
@@ -231,26 +241,27 @@ class CMakeExecutionTests(TemporaryProject):
         )
         self.assertEqual(self.execute(), 1)
         for configuration in ("debug", "release"):
-            log = (self.output / f"build-probe-multi-{configuration}.log").read_text()
+            log = (self.output / f"build-selected-{configuration}.log").read_text()
             self.assertIn("error: one", log)
             self.assertIn("error: two", log)
-            test = json.loads((self.output / f"stage-test-probe-multi-{configuration}.json").read_text())
+            test = json.loads((self.output / f"stage-test-selected-{configuration}.json").read_text())
             self.assertEqual(test["status"], "skipped")
         with contextlib.redirect_stdout(io.StringIO()):
             result = native_check.report(self.source, self.output, "probe", "llvm-libcxx", "failure", {})
         self.assertEqual(len(result["diagnostics"]), 4)
-        self.assertEqual(result["failed_stage"], "build-probe-multi-debug")
+        self.assertEqual(result["failed_stage"], "build-selected-debug")
 
-    def test_multi_config_failure_does_not_skip_single_config_checks(self):
+    def test_configure_failure_does_not_skip_other_configurations(self):
         self.create_project(
-            'if(CMAKE_GENERATOR STREQUAL "Ninja Multi-Config")\n'
-            '  message(FATAL_ERROR "multi-config probe failure")\nendif()\n'
+            'if(CMAKE_BUILD_TYPE STREQUAL "Debug")\n'
+            '  message(FATAL_ERROR "debug probe failure")\nendif()\n'
             'add_test(NAME unused COMMAND "${CMAKE_COMMAND}" -E true)\n'
         )
         self.assertEqual(self.execute(), 1)
-        for configuration in ("debug", "release"):
-            result = json.loads((self.output / f"stage-configure-probe-{configuration}.json").read_text())
-            self.assertEqual(result["status"], "success")
+        debug = json.loads((self.output / "stage-configure-selected-debug.json").read_text())
+        release = json.loads((self.output / "stage-configure-selected-release.json").read_text())
+        self.assertEqual(debug["status"], "failure")
+        self.assertEqual(release["status"], "success")
 
 
 if __name__ == "__main__":

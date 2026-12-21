@@ -9,7 +9,9 @@ on:
         description: Native identity to test
         type: choice
         required: true
+        default: all
         options:
+          - all
           - windows-x64-msvc
           - windows-arm64-msvc
           - linux-x64-clang-libcxx
@@ -41,5 +43,5 @@ jobs:
     with:
       fast-command: pdm run check-fast
       native-identities: *identities
-      targeted: true
-      target-identity: ${{ inputs.identity }}
+      targeted: ${{ inputs.identity != 'all' }}
+      target-identity: ${{ inputs.identity != 'all' && inputs.identity || '' }}

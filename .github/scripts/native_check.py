@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import platform
 import re
 import shlex
 import subprocess
@@ -31,9 +32,12 @@ def load_presets(source: Path) -> dict[str, dict[str, dict[str, Any]]]:
         visiting.add(path)
         document = json.loads(path.read_text(encoding="utf-8"))
         for include in document.get("include", []):
-            if not isinstance(include, str) or "$" in include:
-                raise ValueError(f"Native CI requires literal preset includes: {include!r} in {path}")
-            load(path.parent / include)
+            if not isinstance(include, str):
+                raise ValueError(f"Invalid preset include: {include!r} in {path}")
+            expanded = include.replace("${hostSystemName}", platform.system()).replace("${sourceDir}", str(source))
+            if "$" in expanded:
+                raise ValueError(f"Unsupported preset include: {include!r} in {path}")
+            load(path.parent / expanded)
         for kind, entries in presets.items():
             for preset in document.get(kind, []):
                 name = preset["name"]
@@ -110,21 +114,82 @@ def run_stage(
     )
 
 
-def run_cmake(source: Path, output: Path, identity: str, configurations: list[str], cmake: Path) -> int:
+def run_cmake(source: Path, output: Path, identity: str, configurations: list[dict[str, str]], cmake: Path) -> int:
     """Execute the project's workflow steps, continuing independent configurations."""
     presets = load_presets(source)
-    workflow = presets["workflowPresets"].get(identity)
-    if workflow is None:
-        raise ValueError(f"No committed workflow preset for {identity}")
-    steps = workflow["steps"]
-    if not steps or steps[0] != {"type": "configure", "name": identity}:
-        raise ValueError(f"Workflow {identity} must start by configuring its identity")
-    if any(step["type"] not in {"build", "test"} for step in steps[1:]):
-        raise ValueError(f"Workflow {identity} must contain configure followed by build/test steps")
-    singles = [f"{identity}-{configuration}" for configuration in configurations]
-    for name in singles:
-        if name not in presets["configurePresets"]:
-            raise ValueError(f"No committed single-config preset: {name}")
+    if not configurations or not all(
+        isinstance(item, dict) and set(item) == {"configuration", "preset"}
+        and all(isinstance(value, str) and value for value in item.values())
+        for item in configurations
+    ):
+        raise ValueError("Expected configuration and preset pairs")
+    def field(name: str, key: str, visited: frozenset[str] = frozenset()) -> Any:
+        if name in visited:
+            raise ValueError(f"Cyclic configure preset inheritance: {name}")
+        preset = presets["configurePresets"].get(name)
+        if preset is None:
+            raise ValueError(f"No committed configure preset: {name}")
+        if key in preset:
+            return preset[key]
+        parents = preset.get("inherits", [])
+        for parent in [parents] if isinstance(parents, str) else parents:
+            value = field(parent, key, visited | {name})
+            if value is not None:
+                return value
+        return None
+
+    def cache_value(name: str, key: str, visited: frozenset[str] = frozenset()) -> Any:
+        if name in visited:
+            raise ValueError(f"Cyclic configure preset inheritance: {name}")
+        preset = presets["configurePresets"].get(name)
+        if preset is None:
+            raise ValueError(f"No committed configure preset: {name}")
+        values = preset.get("cacheVariables", {})
+        if key in values:
+            value = values[key]
+            return value.get("value") if isinstance(value, dict) else value
+        parents = preset.get("inherits", [])
+        for parent in [parents] if isinstance(parents, str) else parents:
+            value = cache_value(parent, key, visited | {name})
+            if value is not None:
+                return value
+        return None
+
+    names = []
+    directories = set()
+    for selection in configurations:
+        name, configuration = selection["preset"], selection["configuration"]
+        if name in names:
+            raise ValueError(f"Duplicate selection: {name}")
+        names.append(name)
+        workflow = presets["workflowPresets"].get(name)
+        expected = [{"type": kind, "name": name} for kind in ("configure", "build", "test")]
+        if workflow is None or workflow.get("steps") != expected:
+            raise ValueError(f"Workflow {name} must configure, build, and test the mapped preset")
+        for kind in ("buildPresets", "testPresets"):
+            preset = presets[kind].get(name)
+            if preset is None or preset.get("configurePreset") != name:
+                raise ValueError(f"Missing or mismatched {kind} preset: {name}")
+        if cache_value(name, "SYNODIC_BUILD_IDENTITY") != identity:
+            raise ValueError(f"Preset {name} does not select identity {identity}")
+        if cache_value(name, "CMAKE_BUILD_TYPE") != configuration:
+            raise ValueError(f"Preset {name} does not select configuration {configuration}")
+        if field(name, "generator") != "Ninja":
+            raise ValueError(f"Preset {name} must use Ninja")
+        binary_dir = field(name, "binaryDir")
+        if not isinstance(binary_dir, str):
+            raise ValueError(f"Preset {name} has no build directory")
+        for macro, value in {
+            "${sourceDir}": str(source), "${sourceParentDir}": str(source.parent),
+            "${sourceDirName}": source.name, "${presetName}": name,
+        }.items():
+            binary_dir = binary_dir.replace(macro, value)
+        if "$" in binary_dir:
+            raise ValueError(f"Preset {name} has an unsupported build directory: {binary_dir}")
+        directory = (source / binary_dir).resolve()
+        if directory in directories:
+            raise ValueError(f"Preset {name} shares a build directory with another preset")
+        directories.add(directory)
     ctest = cmake.with_name("ctest" + cmake.suffix)
     if not cmake.is_file() or not ctest.is_file():
         raise ValueError(f"The pinned CMake and CTest executables must exist: {cmake}, {ctest}")
@@ -132,10 +197,8 @@ def run_cmake(source: Path, output: Path, identity: str, configurations: list[st
     output.mkdir(parents=True, exist_ok=True)
     # CMake 4.4's --presets-file keeps CI policy out of developer and committed presets.
     tests = []
-    for step in steps:
-        if step["type"] == "test":
-            name = step["name"]
-            tests.append({
+    for name in names:
+        tests.append({
                 "name": f"{name}-ci",
                 "inherits": name,
                 "output": {
@@ -152,37 +215,26 @@ def run_cmake(source: Path, output: Path, identity: str, configurations: list[st
     }, indent=2) + "\n", encoding="utf-8")
 
     results = []
-    configured, built = False, False
-    for step in steps:
-        kind, name = step["type"], step["name"]
-        stage = "configure-multi" if kind == "configure" else f"{kind}-{name}"
-        if kind != "configure" and (not configured or (kind == "test" and not built)):
-            results.append(save_stage(
-                output, stage, [], "skipped", started=time.time(),
-                reason="The prerequisite configure or build failed.",
-            ))
-            continue
-        if kind == "configure":
-            command = [str(cmake), "--preset", name]
-            reproduction = ["cmake", "--preset", name]
-        elif kind == "build":
-            command = [str(cmake), "--build", "--preset", name, "--", "-k", "0"]
-            reproduction = ["cmake", "--build", "--preset", name, "--", "-k", "0"]
-        else:
-            command = [str(ctest), "--presets-file", str(overlay), "--preset", f"{name}-ci"]
-            reproduction = ["ctest", "--preset", name]
-        result = run_stage(source, output, stage, command, reproduction)
-        results.append(result)
-        if kind == "configure":
-            configured = result["status"] == "success"
-        elif kind == "build":
-            built = result["status"] == "success"
-    # These are independent configure checks, including identities previously omitted.
-    for name in singles:
-        results.append(run_stage(
-            source, output, f"configure-{name}", [str(cmake), "--preset", name],
-            ["cmake", "--preset", name],
-        ))
+    for name in names:
+        ready = True
+        for kind in ("configure", "build", "test"):
+            stage = f"{kind}-{name}"
+            if not ready:
+                results.append(save_stage(output, stage, [], "skipped", started=time.time(),
+                                          reason="The prerequisite configure or build failed."))
+                continue
+            if kind == "configure":
+                command = [str(cmake), "--preset", name]
+                reproduction = ["cmake", "--preset", name]
+            elif kind == "build":
+                command = [str(cmake), "--build", "--preset", name, "--", "-k", "0"]
+                reproduction = ["cmake", "--build", "--preset", name, "--", "-k", "0"]
+            else:
+                command = [str(ctest), "--presets-file", str(overlay), "--preset", f"{name}-ci"]
+                reproduction = ["ctest", "--preset", name]
+            result = run_stage(source, output, stage, command, reproduction)
+            results.append(result)
+            ready = result["status"] == "success"
     return 0 if all(result["status"] == "success" for result in results) else 1
 
 
@@ -246,7 +298,7 @@ def sarif_report(source: Path, identity: str, diagnostics: list[dict[str, Any]])
 
 def report(
     source: Path, output: Path, identity: str, toolchain: str, job_status: str,
-    step_results: dict[str, dict[str, Any]],
+    step_results: dict[str, dict[str, Any]], *, cmake_presets: list[str] | None = None,
 ) -> dict[str, Any]:
     """Publish diagnostics as artifacts, never as a replacement for job status."""
     output.mkdir(parents=True, exist_ok=True)
@@ -270,7 +322,11 @@ def report(
     ) else "failure"
     if job_status == "cancelled":
         status = "cancelled"
-    cmake_lane = any(stage["stage"] == "configure-multi" for stage in stages)
+    cmake_lane = cmake_presets is not None or any(stage["stage"].startswith("configure-") for stage in stages)
+    if cmake_presets is None:
+        cmake_presets = [
+            stage["stage"][len("configure-"):] for stage in stages if stage["stage"].startswith("configure-")
+        ]
     exported = output / "first-party.json"
     first_party = json.loads(exported.read_text(encoding="utf-8"))["packages"] if exported.is_file() else []
     result = {
@@ -281,8 +337,9 @@ def report(
         "first_party": first_party,
         "reproduction": {
             "environment": {"CPPYTHON_IDENTITY": identity} if cmake_lane else {},
-            "commands": (["pdm run prepare", f"cmake --workflow --preset {identity}"]
-                         if cmake_lane else [
+            "commands": (["pdm run prepare"] + [
+                f"cmake --workflow --preset {name}" for name in cmake_presets
+            ] if cmake_lane else [
                              shlex.join(stage["reproduction"]) for stage in stages
                              if stage["stage"] == "native-command"
                          ]),
@@ -336,7 +393,7 @@ def main() -> int:
     command.add_argument("--stage", required=True)
     command.add_argument("--shell", required=True, help="The invoking Bash executable, not a PATH lookup.")
     cmake = subcommands.add_parser("cmake")
-    cmake.add_argument("--configurations", nargs="+", required=True)
+    cmake.add_argument("--configurations", required=True, help="JSON configuration and preset pairs")
     summary = subcommands.add_parser("report")
     summary.add_argument("--job-status", required=True, choices=("success", "failure", "cancelled"))
     args = parser.parse_args()
@@ -350,11 +407,15 @@ def main() -> int:
         return result["returncode"]
     if args.action == "cmake":
         return run_cmake(
-            source, output, os.environ["NATIVE_IDENTITY"], args.configurations, Path(os.environ["CMAKE_BINARY"]),
+            source, output, os.environ["NATIVE_IDENTITY"], json.loads(args.configurations), Path(os.environ["CMAKE_BINARY"]),
         )
     report(
         source, output, os.environ["NATIVE_IDENTITY"], os.environ["NATIVE_TOOLCHAIN"],
         args.job_status, json.loads(os.environ["NATIVE_STEP_RESULTS"]),
+        cmake_presets=(
+            [item["preset"] for item in json.loads(os.environ["NATIVE_CONFIGURATIONS"])]
+            if os.environ.get("NATIVE_MODE") == "cmake" else None
+        ),
     )
     return 0
 

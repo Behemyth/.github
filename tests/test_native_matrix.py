@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,39 +14,65 @@ SPEC.loader.exec_module(native_matrix)
 
 
 def canonical_table():
-    rows = []
+    rows = {}
     for name in native_matrix.REGISTRY:
         operating_system, architecture, compiler = name.split("-", 3)[:3]
         configurations = ["Debug"] if name.endswith("-sanitize") else ["Debug", "Development", "Release"]
-        rows.append(
-            {
-                "name": name,
+        rows[name] = {
                 "os": operating_system,
                 "arch": architecture,
                 "compiler": compiler,
                 "standard-library": "msvc" if compiler == "msvc" else "libc++",
-                "variant": "sanitize" if name.endswith("-sanitize") else "",
-                "configurations": configurations,
-                "dependency-build-types": {
-                    configuration: "Debug" if configuration == "Debug" else "Release"
+                **({"variant": "sanitize"} if name.endswith("-sanitize") else {}),
+                "configurations": {
+                    configuration: {"cmake": "sanitize" if name.endswith("-sanitize") else
+                                    (("arm64-" if architecture == "arm64" and operating_system != "macos" else "")
+                                     + configuration.lower())}
                     for configuration in configurations
                 },
             }
-        )
-    return native_matrix._identity_table({"version": 1, "identities": rows}, "test")
+    return {"version": 1, "targets": rows, "published": {
+        "Debug": "Debug", "Development": "Release", "Release": "Release"
+    }, "cross-builds": []}
 
 
 class IdentityMatrixTests(unittest.TestCase):
     def setUp(self):
         self.canonical = canonical_table()
-        self.selection = list(self.canonical)
+        self.selection = list(self.canonical["targets"])
 
     def test_resolves_all_identities_and_single_config_coverage(self):
         result = native_matrix.resolve_matrix(self.canonical, self.selection, consumer=self.canonical)
         self.assertEqual([lane["identity"] for lane in result["include"]], self.selection)
         sanitizer = next(lane for lane in result["include"] if lane["identity"].endswith("-sanitize"))
-        self.assertEqual(sanitizer["configurations"], ["debug"])
+        self.assertEqual(sanitizer["configurations"], [{"configuration": "Debug", "preset": "sanitize"}])
         self.assertTrue(all("single" not in lane for lane in result["include"]))
+
+    def test_preset_mapping_is_not_derived_from_identity_or_configuration(self):
+        target = self.canonical["targets"][self.selection[0]]
+        target["configurations"]["Development"]["cmake"] = "custom-development"
+        result = native_matrix.resolve_matrix(self.canonical, None, consumer=self.canonical)
+        self.assertIn(
+            {"configuration": "Development", "preset": "custom-development"},
+            result["include"][0]["configurations"],
+        )
+
+    def test_cmake_selection_cannot_reduce_full_coverage(self):
+        with self.assertRaisesRegex(ValueError, "every catalog identity"):
+            native_matrix.resolve_matrix(self.canonical, self.selection[:1], consumer=self.canonical)
+
+    def test_catalog_validation_rejects_broken_relationships(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "catalog.json"
+            self.canonical["cross-builds"] = [{"os": "windows", "arch": "x64", "target": "missing"}]
+            path.write_text(json.dumps(self.canonical), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid cross-build"):
+                native_matrix.load_catalog(path)
+            self.canonical["cross-builds"] = []
+            del self.canonical["published"]["Debug"]
+            path.write_text(json.dumps(self.canonical), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "published mapping"):
+                native_matrix.load_catalog(path)
 
     def test_python_caller_can_use_canonical_table_without_consumer_manifest(self):
         result = native_matrix.resolve_matrix(self.canonical, self.selection, mode="command")
@@ -53,7 +80,7 @@ class IdentityMatrixTests(unittest.TestCase):
 
     def test_an_omitted_selection_runs_every_canonical_identity(self):
         result = native_matrix.resolve_matrix(self.canonical, None, consumer=self.canonical)
-        self.assertEqual([lane["identity"] for lane in result["include"]], list(self.canonical))
+        self.assertEqual([lane["identity"] for lane in result["include"]], list(self.canonical["targets"]))
         target = self.selection[1]
         targeted = native_matrix.resolve_matrix(
             self.canonical, None, target=target, targeted=True, consumer=self.canonical
@@ -63,14 +90,14 @@ class IdentityMatrixTests(unittest.TestCase):
     def test_cmake_caller_must_commit_matching_manifest(self):
         with self.assertRaisesRegex(ValueError, "must commit"):
             native_matrix.resolve_matrix(self.canonical, self.selection)
-        changed = {name: dict(row) for name, row in self.canonical.items()}
-        changed[self.selection[0]]["arch"] = "arm64"
+        changed = json.loads(json.dumps(self.canonical))
+        changed["targets"][self.selection[0]]["arch"] = "arm64"
         with self.assertRaisesRegex(ValueError, "differs"):
             native_matrix.resolve_matrix(self.canonical, self.selection, consumer=changed)
 
     def test_registry_must_match_canonical_table(self):
-        missing = dict(self.canonical)
-        del missing[self.selection[0]]
+        missing = json.loads(json.dumps(self.canonical))
+        del missing["targets"][self.selection[0]]
         with self.assertRaisesRegex(ValueError, "registry differs"):
             native_matrix.resolve_matrix(missing, self.selection, mode="command")
 
@@ -97,9 +124,11 @@ class IdentityMatrixTests(unittest.TestCase):
     def test_invalid_mode_and_duplicate_manifest_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "Unknown native mode"):
             native_matrix.resolve_matrix(self.canonical, self.selection, mode="other")
-        row = next(iter(self.canonical.values()))
-        with self.assertRaisesRegex(ValueError, "duplicate identity"):
-            native_matrix._identity_table({"version": 1, "identities": [row, row]}, "test")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "catalog.json"
+            path.write_text('{"version":1,"version":1}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+                native_matrix.load_catalog(path)
 
 
 class ConfigurationSourceTests(unittest.TestCase):
@@ -194,11 +223,17 @@ class WorkflowEnvironmentTests(unittest.TestCase):
         self.assertIn("fail-fast: false", native)
         self.assertIn("needs: [fast, preflight, native]", aggregate)
         self.assertNotIn("matrix.single", native)
-        self.assertIn("--configurations $CONFIGURATIONS", native)
+        self.assertIn('--configurations "$NATIVE_CONFIGURATIONS"', native)
         self.assertNotIn("schedule:", workflow)
         template = (SCRIPT.parents[2] / "workflow-templates" / "native-check.yml").read_text(encoding="utf-8")
         self.assertNotIn("\n  push:", template)
         self.assertNotIn("\n  schedule:", template)
+        self.assertIn("default: all", template)
+        self.assertIn("          - all\n", template)
+        self.assertIn("if: github.event_name != 'workflow_dispatch'", template)
+        self.assertIn("if: github.event_name == 'workflow_dispatch'", template)
+        self.assertIn("targeted: ${{ inputs.identity != 'all' }}", template)
+        self.assertIn("target-identity: ${{ inputs.identity != 'all' && inputs.identity || '' }}", template)
 
     def test_dev_drive_workspace_is_used_by_commands_and_package_cache(self):
         workflow = (SCRIPT.parents[1] / "workflows" / "native-check.yml").read_text(encoding="utf-8")

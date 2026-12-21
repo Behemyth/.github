@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -29,49 +28,82 @@ _ARCHITECTURES = {
 }
 
 
-def _identity_table(data: dict[str, Any], source: str) -> dict[str, dict[str, Any]]:
-    if data.get("version") != 1 or not isinstance(data.get("identities"), list) or not data["identities"]:
-        raise ValueError(f"{source}: expected a nonempty version 1 identity table")
-    identities: dict[str, dict[str, Any]] = {}
-    for row in data["identities"]:
-        if not isinstance(row, dict):
-            raise ValueError(f"{source}: every identity must be a table")
-        name = row.get("name")
-        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
-            raise ValueError(f"{source}: invalid identity name {name!r}")
-        if name in identities:
-            raise ValueError(f"{source}: duplicate identity {name}")
-        configurations = row.get("configurations")
-        mapping = row.get("dependency-build-types")
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def load_catalog(path: Path) -> dict[str, Any]:
+    """Load and validate the distributed catalog, including its relationships."""
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_pairs)
+    if not isinstance(data, dict) or set(data) != {"version", "published", "targets", "cross-builds"}:
+        raise ValueError(f"{path}: invalid catalog fields")
+    published, targets, cross = data["published"], data["targets"], data["cross-builds"]
+    if (
+        not isinstance(data["version"], int) or isinstance(data["version"], bool) or data["version"] != 1
+        or not isinstance(published, dict) or not published or not isinstance(targets, dict) or not targets
+    ):
+        raise ValueError(f"{path}: expected a nonempty version 1 catalog")
+    if not all(isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip() for k, v in published.items()):
+        raise ValueError(f"{path}: invalid published mappings")
+    names = set()
+    for name, row in targets.items():
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) or not isinstance(row, dict):
+            raise ValueError(f"{path}: invalid target {name!r}")
+        required = {"os", "arch", "compiler", "standard-library", "configurations"}
+        if not required <= set(row) or set(row) - required - {"variant"}:
+            raise ValueError(f"{path}: invalid fields for {name}")
+        os_name, arch = row["os"], row["arch"]
         if (
-            not isinstance(configurations, list)
-            or not configurations
-            or not all(isinstance(value, str) and value for value in configurations)
-            or len(configurations) != len(set(configurations))
-            or not isinstance(mapping, dict)
-            or set(configurations) != set(mapping)
-            or not all(isinstance(value, str) and value for value in mapping.values())
+            not isinstance(os_name, str) or not isinstance(arch, str)
+            or os_name not in {"windows", "linux", "macos"} or arch not in {"x64", "arm64"}
         ):
-            raise ValueError(f"{source}: invalid configurations for {name}")
-        keys = ("os", "arch", "compiler", "standard-library")
-        if not all(isinstance(row.get(key), str) and row[key] for key in keys):
-            raise ValueError(f"{source}: incomplete identity facts for {name}")
-        identities[name] = row
-    return identities
+            raise ValueError(f"{path}: invalid platform for {name}")
+        expected = ("msvc", "msvc") if os_name == "windows" else ("clang", "libc++")
+        if (row["compiler"], row["standard-library"]) != expected:
+            raise ValueError(f"{path}: invalid compiler for {name}")
+        if "variant" in row and (row["variant"] != "sanitize" or (os_name, arch) != ("linux", "x64")):
+            raise ValueError(f"{path}: invalid variant for {name}")
+        configurations = row["configurations"]
+        if not isinstance(configurations, dict) or not configurations:
+            raise ValueError(f"{path}: invalid configurations for {name}")
+        for config, selection in configurations.items():
+            if not isinstance(config, str) or not config.strip() or config not in published:
+                raise ValueError(f"{path}: no published mapping for {name}/{config}")
+            if (
+                not isinstance(selection, dict) or set(selection) != {"cmake"}
+                or not isinstance(selection["cmake"], str)
+                or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", selection["cmake"])
+            ):
+                raise ValueError(f"{path}: invalid CMake selection for {name}/{config}")
+            key = os_name, selection["cmake"]
+            if key in names:
+                raise ValueError(f"{path}: duplicate CMake selection {key}")
+            names.add(key)
+    if not isinstance(cross, list):
+        raise ValueError(f"{path}: invalid cross-builds")
+    seen = set()
+    for item in cross:
+        if (
+            not isinstance(item, dict) or set(item) != {"os", "arch", "target"}
+            or not all(isinstance(item[key], str) for key in item)
+            or item["os"] not in {"windows", "linux", "macos"} or item["arch"] not in {"x64", "arm64"}
+            or item["target"] not in targets
+        ):
+            raise ValueError(f"{path}: invalid cross-build {item!r}")
+        key = item["os"], item["arch"], item["target"]
+        if key in seen:
+            raise ValueError(f"{path}: duplicate cross-build {key}")
+        seen.add(key)
+    return data
 
 
-def load_canonical(configuration: Path) -> dict[str, dict[str, Any]]:
-    """Render the canonical manifest directly from the configuration checkout."""
-    from jinja2 import Environment, FileSystemLoader, StrictUndefined
-
-    environment = Environment(
-        loader=FileSystemLoader(configuration),
-        undefined=StrictUndefined,
-        autoescape=False,
-        keep_trailing_newline=True,
-    )
-    template = environment.get_template("template/tool/identities.toml.jinja")
-    return _identity_table(tomllib.loads(template.render()), str(configuration))
+def load_canonical(configuration: Path) -> dict[str, Any]:
+    return load_catalog(configuration / "template" / "tool" / "catalog.json")
 
 
 def configuration_ref(answers: Path, repository: str, ref: str) -> str:
@@ -124,12 +156,12 @@ def checkout_configuration(repository: str, ref: str, destination: Path) -> str:
 
 
 def resolve_matrix(
-    canonical: dict[str, dict[str, Any]],
+    canonical: dict[str, Any],
     selection: Any,
     *,
     target: str = "",
     targeted: bool = False,
-    consumer: dict[str, dict[str, Any]] | None = None,
+    consumer: dict[str, Any] | None = None,
     mode: str = "cmake",
 ) -> dict[str, list[dict[str, Any]]]:
     """Validate identities and return the matrix GitHub Actions consumes.
@@ -138,21 +170,24 @@ def resolve_matrix(
     """
     if mode not in {"cmake", "command"}:
         raise ValueError(f"Unknown native mode: {mode!r}")
-    if set(canonical) != set(REGISTRY):
+    targets = canonical["targets"]
+    if set(targets) != set(REGISTRY):
         raise ValueError(
             f"Identity registry differs from configuration: "
-            f"missing={sorted(set(canonical) - set(REGISTRY))}, extra={sorted(set(REGISTRY) - set(canonical))}"
+            f"missing={sorted(set(targets) - set(REGISTRY))}, extra={sorted(set(REGISTRY) - set(targets))}"
         )
     if consumer is None and mode == "cmake":
-        raise ValueError("A CMake caller must commit tool/identities.toml")
+        raise ValueError("A CMake caller must commit tool/catalog.json")
     if consumer is not None and consumer != canonical:
         raise ValueError("The caller's identity table differs from the canonical configuration table")
     if selection is None:
-        selection = list(canonical)
+        selection = list(targets)
     if not isinstance(selection, list) or not selection or not all(isinstance(value, str) for value in selection):
         raise ValueError("Native identities must be a nonempty JSON array of names")
     if len(selection) != len(set(selection)):
         raise ValueError("Native identities must be unique")
+    if mode == "cmake" and set(selection) != set(targets):
+        raise ValueError("A full CMake check must include every catalog identity")
     unknown = set(selection) - set(REGISTRY)
     if unknown:
         raise ValueError(f"Unknown native identities: {', '.join(sorted(unknown))}")
@@ -167,7 +202,7 @@ def resolve_matrix(
 
     lanes = []
     for name in selection:
-        facts = canonical[name]
+        facts = targets[name]
         lanes.append(
             {
                 "identity": name,
@@ -175,7 +210,10 @@ def resolve_matrix(
                 "os": facts["os"],
                 "arch": facts["arch"],
                 "compiler": facts["compiler"],
-                "configurations": [configuration.lower() for configuration in facts["configurations"]],
+                "configurations": [
+                    {"configuration": configuration, "preset": selection["cmake"]}
+                    for configuration, selection in facts["configurations"].items()
+                ],
             }
         )
     return {"include": lanes}
@@ -251,8 +289,8 @@ def main() -> None:
 
     canonical = load_canonical(args.configuration)
     consumer = None
-    if args.consumer is not None and args.consumer.is_file():
-        consumer = _identity_table(tomllib.loads(args.consumer.read_text(encoding="utf-8")), str(args.consumer))
+    if args.mode == "cmake" and args.consumer is not None and args.consumer.is_file():
+        consumer = load_catalog(args.consumer)
     matrix = resolve_matrix(
         canonical,
         json.loads(args.selection) if args.selection.strip() else None,
@@ -271,6 +309,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as error:
+    except (OSError, ValueError) as error:
         print(f"Native matrix error: {error}", file=sys.stderr)
         raise SystemExit(1) from error
