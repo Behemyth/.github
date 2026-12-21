@@ -282,7 +282,6 @@ jobs:
       NATIVE_IDENTITY: ${{ matrix.identity }}
       NATIVE_TOOLCHAIN: ${{ matrix.toolchain }}
       NATIVE_MODE: ${{ inputs.native-mode }}
-      NATIVE_CONFIGURATIONS: ${{ toJSON(matrix.configurations) }}
       NATIVE_WORKSPACE: ${{ github.workspace }}
     defaults:
       run:
@@ -577,6 +576,8 @@ jobs:
         id: cmake
         if: inputs.native-mode == 'cmake'
         shell: bash
+        env:
+          NATIVE_CONFIGURATIONS: ${{ toJSON(matrix.configurations) }}
         run: pdm run python .native-workflow/.github/scripts/native_check.py cmake --configurations "$NATIVE_CONFIGURATIONS"
 
       - name: Run project-wide native command
@@ -664,6 +665,7 @@ jobs:
         if: always()
         shell: bash
         env:
+          NATIVE_CONFIGURATIONS: ${{ toJSON(matrix.configurations) }}
           NATIVE_STEP_RESULTS: ${{ toJSON(steps) }}
         run: python .native-workflow/.github/scripts/native_check.py report --job-status "${{ job.status }}"
 

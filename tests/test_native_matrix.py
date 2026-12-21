@@ -245,6 +245,16 @@ class WorkflowEnvironmentTests(unittest.TestCase):
         self.assertNotIn("path: ${{ runner.temp }}/conan-home/p", native)
         self.assertIn("Get-Volume -FilePath $env:DEV_DRIVE_WORKSPACE", native)
 
+    def test_matrix_json_is_scoped_after_msvc_environment_capture(self):
+        workflow = (SCRIPT.parents[1] / "workflows" / "native-check.yml").read_text(encoding="utf-8")
+        native = workflow.split("\n  native:\n", 1)[1].split("\n  ci-result:\n", 1)[0]
+        before_msvc, after_msvc = native.split("      - name: Verify runner and compiler identity", 1)
+        self.assertNotIn("NATIVE_CONFIGURATIONS:", before_msvc)
+        cmake = after_msvc.split("      - name: Run committed CMake selections", 1)[1].split("      - name:", 1)[0]
+        report = after_msvc.split("      - name: Publish structured native result", 1)[1].split("      - name:", 1)[0]
+        for step in (cmake, report):
+            self.assertIn("NATIVE_CONFIGURATIONS: ${{ toJSON(matrix.configurations) }}", step)
+
     def test_project_identity_is_scoped_to_cmake_preparation(self):
         workflow = (SCRIPT.parents[1] / "workflows" / "native-check.yml").read_text(encoding="utf-8")
         native_job = workflow.split("\n  native:\n", 1)[1].split("\n  ci-result:\n", 1)[0]
