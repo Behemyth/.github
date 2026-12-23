@@ -379,7 +379,10 @@ def report(
             for item in diagnostics[:10]
         ]
         lines.append("```")
-    if (output / "provider-failure.log").is_file():
+    provider_report = output / "provider-failure.log"
+    if outcomes.get("prepare") != "failure":
+        provider_report.unlink(missing_ok=True)
+    elif provider_report.is_file():
         lines += ["", "Sanitized provider failure output is in `provider-failure.log`."]
     failures = [stage for stage in stages if stage["status"] == "failure"]
     if failures:

@@ -126,7 +126,10 @@ class NativeCheckTests(TemporaryProject):
         ]
         with contextlib.redirect_stdout(io.StringIO()):
             result = native_check.run_stage(self.source, self.output, "prepare", command)
-            native_check.report(self.source, self.output, "probe", "msvc", "failure", {}, cmake_presets=["debug"])
+            native_check.report(
+                self.source, self.output, "probe", "msvc", "failure",
+                {"prepare": {"outcome": "failure"}}, cmake_presets=["debug"],
+            )
         self.assertEqual(result["returncode"], 4)
         self.assertEqual(report.read_text(encoding="utf-8"), "provider error")
         self.assertIn("provider-failure.log", (self.output / "summary.md").read_text())
@@ -142,6 +145,14 @@ class NativeCheckTests(TemporaryProject):
             native_check.run_stage(
                 self.source, self.output, "prepare",
                 [sys.executable, "-c", "import os; open(os.environ['CPPYTHON_FAILURE_REPORT'], 'w').write('stale')"],
+            )
+        self.assertFalse(report.exists())
+
+        report.write_text("stale")
+        with contextlib.redirect_stdout(io.StringIO()):
+            native_check.report(
+                self.source, self.output, "probe", "msvc", "failure",
+                {"prepare": {"outcome": "skipped"}}, cmake_presets=["debug"],
             )
         self.assertFalse(report.exists())
 
