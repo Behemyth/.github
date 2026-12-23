@@ -78,13 +78,19 @@ def run_stage(
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", stage):
         raise ValueError(f"Invalid stage name: {stage!r}")
     output.mkdir(parents=True, exist_ok=True)
+    environment = None
+    provider_report = output / "provider-failure.log"
+    if stage == "prepare":
+        provider_report.unlink(missing_ok=True)
+        environment = os.environ.copy()
+        environment["CPPYTHON_FAILURE_REPORT"] = str(provider_report.resolve())
     started = time.time()
     print(f"::group::{stage}: {shlex.join(command)}", flush=True)
     with (output / f"{stage}.log").open("w", encoding="utf-8") as log:
         try:
             process = subprocess.Popen(
                 command, cwd=source, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
+                text=True, encoding="utf-8", errors="replace", env=environment,
             )
         except OSError as error:
             message = f"Cannot execute {command[0]}: {error}\n"
@@ -107,6 +113,11 @@ def run_stage(
                             )
                     print(displayed, end="", flush=True)
             returncode = process.wait()
+    if stage == "prepare":
+        if returncode == 0:
+            provider_report.unlink(missing_ok=True)
+        elif not provider_report.is_file():
+            print("::warning::No provider failure report was produced for this preparation failure.")
     print("::endgroup::", flush=True)
     return save_stage(
         output, stage, command, "success" if returncode == 0 else "failure",
@@ -368,9 +379,16 @@ def report(
             for item in diagnostics[:10]
         ]
         lines.append("```")
+    if (output / "provider-failure.log").is_file():
+        lines += ["", "Sanitized provider failure output is in `provider-failure.log`."]
     failures = [stage for stage in stages if stage["status"] == "failure"]
     if failures:
-        lines += ["", "Reproduce after preparing this identity:", "", "```text"]
+        lines += ["", "Reproduce failed stages:"]
+        if cmake_lane:
+            lines.append(f"Set `CPPYTHON_IDENTITY={identity}` in the environment.")
+            if any(stage["stage"].startswith(("configure-", "build-", "test-")) for stage in failures):
+                lines.append("Prepare dependencies before running CMake stages.")
+        lines += ["", "```text"]
         lines += [shlex.join(stage["reproduction"]) for stage in failures]
         lines.append("```")
     lines += ["", "Full logs, JUnit, JSON, and SARIF are in the lane artifact.",

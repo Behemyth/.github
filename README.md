@@ -131,6 +131,10 @@ Every native lane uploads `native-<identity>-<attempt>` for seven days, includin
   diagnostics, exported first-party packages, and reproduction commands;
 - `summary.md`: stage timings, the failed stage, and the first ten diagnostics;
 - per-stage logs and `junit-*.xml` test reports;
+- `provider-failure.log` when CPPython supplies captured preparation failure
+  output. Common credential forms are redacted, but arbitrary provider output
+  can contain secrets that redaction cannot recognize. Treat artifacts as
+  potentially sensitive and do not pass credentials through build output;
 - `diagnostics.sarif`: SARIF 2.1.0 generated from Clang and MSVC source
   diagnostics in the logs, without experimental compiler output flags.
 

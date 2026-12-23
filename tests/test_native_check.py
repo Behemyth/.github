@@ -97,6 +97,10 @@ class NativeCheckTests(TemporaryProject):
 
     def test_preparation_failure_still_reports_mapped_reproduction(self):
         with contextlib.redirect_stdout(io.StringIO()):
+            native_check.run_stage(
+                self.source, self.output, "prepare",
+                [sys.executable, "-c", "raise SystemExit(1)"], ["pdm", "run", "prepare"],
+            )
             result = native_check.report(
                 self.source, self.output, "probe", "msvc", "failure",
                 {"prepare": {"outcome": "failure"}}, cmake_presets=["custom-debug", "custom-release"],
@@ -105,6 +109,53 @@ class NativeCheckTests(TemporaryProject):
         self.assertEqual(result["reproduction"]["commands"], [
             "pdm run prepare", "cmake --workflow --preset custom-debug", "cmake --workflow --preset custom-release",
         ])
+        summary = (self.output / "summary.md").read_text()
+        self.assertIn("Set `CPPYTHON_IDENTITY=probe`", summary)
+        self.assertIn("pdm run prepare", summary)
+        self.assertNotIn("Prepare dependencies before", summary)
+
+    def test_preparation_report_is_scoped_and_stale_output_is_removed(self):
+        report = self.output / "provider-failure.log"
+        self.output.mkdir(parents=True)
+        report.write_text("stale")
+        command = [
+            sys.executable, "-c",
+            "import os; from pathlib import Path; "
+            "p = Path(os.environ['CPPYTHON_FAILURE_REPORT']); "
+            "p.write_text('provider error', encoding='utf-8'); raise SystemExit(4)",
+        ]
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = native_check.run_stage(self.source, self.output, "prepare", command)
+            native_check.report(self.source, self.output, "probe", "msvc", "failure", {}, cmake_presets=["debug"])
+        self.assertEqual(result["returncode"], 4)
+        self.assertEqual(report.read_text(encoding="utf-8"), "provider error")
+        self.assertIn("provider-failure.log", (self.output / "summary.md").read_text())
+
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            native_check.run_stage(
+                self.source, self.output, "prepare", [sys.executable, "-c", "raise SystemExit(2)"],
+            )
+        self.assertFalse(report.exists())
+        self.assertIn("No provider failure report", console.getvalue())
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            native_check.run_stage(
+                self.source, self.output, "prepare",
+                [sys.executable, "-c", "import os; open(os.environ['CPPYTHON_FAILURE_REPORT'], 'w').write('stale')"],
+            )
+        self.assertFalse(report.exists())
+
+    def test_build_failure_reproduction_includes_preparation_prerequisite(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            native_check.run_stage(
+                self.source, self.output, "build-debug",
+                [sys.executable, "-c", "raise SystemExit(1)"], ["cmake", "--build", "--preset", "debug"],
+            )
+            native_check.report(self.source, self.output, "probe", "msvc", "failure", {}, cmake_presets=["debug"])
+        summary = (self.output / "summary.md").read_text()
+        self.assertIn("Set `CPPYTHON_IDENTITY=probe`", summary)
+        self.assertIn("Prepare dependencies before running CMake stages.", summary)
+        self.assertIn("cmake --build --preset debug", summary)
 
     def test_command_success_schema_and_skipped_execution_are_explicit(self):
         with contextlib.redirect_stdout(io.StringIO()):
