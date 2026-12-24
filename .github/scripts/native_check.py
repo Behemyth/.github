@@ -1,6 +1,7 @@
 """Execute committed native presets and publish CI diagnostics without editing them."""
 
 import argparse
+import ast
 import json
 import os
 import platform
@@ -16,6 +17,12 @@ from urllib.parse import quote
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CLANG = re.compile(r'^([^"\r\n<>|]+?):(\d+):(?:(\d+):)?\s*(?:fatal )?(error|warning|note):\s*(.*)$')
 MSVC = re.compile(r"^(.*?)\((\d+)(?:,(\d+))?\)\s*:\s*(?:fatal )?(error|warning|note)\s+([A-Z]+\d+):\s*(.*)$")
+PROVIDER_ERROR = re.compile(r"\berror\s+((?:A|C|D|LNK)[0-9]{3,5}):", re.IGNORECASE)
+PROVIDER_COMMAND = re.compile(r'^(?:"[^"\r\n]*[\\/])?(armasm64|armasm|cl|clang\+\+|clang|gcc|g\+\+)(?:\.exe)?"?(?:\s|$)', re.IGNORECASE)
+CACHE_MISMATCH = re.compile(
+    r"(?m)^([a-z0-9_][a-z0-9_+.-]{0,100}/[a-zA-Z0-9_.+-]+#[a-f0-9]{32,64}"
+    r":[a-f0-9]{40}#[a-f0-9]{32,64}): ERROR:\s*\r?\nManifest mismatch\s*$"
+)
 
 
 def load_presets(source: Path) -> dict[str, dict[str, dict[str, Any]]]:
@@ -279,6 +286,59 @@ def diagnostics_from_log(text: str, source: Path, stage: str) -> list[dict[str, 
     return diagnostics
 
 
+def provider_failure(text: str) -> dict[str, str] | None:
+    """Extract only known diagnostic codes and executable names from provider output."""
+    command = None
+    failed_command = False
+    for line in ANSI.sub("", text).splitlines():
+        if line.startswith("FAILED:"):
+            failed_command = True
+            command = None
+            continue
+        candidate = PROVIDER_COMMAND.match(line.strip())
+        if candidate and failed_command:
+            command = candidate.group(1).lower()
+        match = PROVIDER_ERROR.search(line)
+        if match:
+            result = {"code": match.group(1).upper()}
+            if command:
+                result["executable"] = command
+            return result
+    return None
+
+
+def failure_category(stage: str | None, provider: dict[str, str] | None, text: str = "") -> str:
+    if stage and stage.startswith("configure-"):
+        return "project_configure"
+    if stage and stage.startswith("build-"):
+        return "project_build"
+    if stage and stage.startswith("test-"):
+        return "project_test"
+    if stage == "prepare" and re.search(r"(?m)^ERROR: Package '[^\r\n]+' not resolved:", text):
+        return "dependency_acquisition"
+    if stage == "prepare" and provider is not None and "executable" in provider:
+        return "dependency_build"
+    return "unknown"
+
+
+def missing_cached_package_file(text: str, home: Path) -> bool:
+    marker = "FileNotFoundError: [Errno 2] No such file or directory: "
+    cache = Path(os.path.normpath(home / "p" / "b"))
+    for line in text.splitlines():
+        if marker not in line or len(line) > 4096:
+            continue
+        try:
+            filename = ast.literal_eval(line.split(marker, 1)[1].strip())
+            if not isinstance(filename, str) or not Path(filename).is_absolute():
+                continue
+            relative = Path(os.path.normpath(filename)).relative_to(cache)
+        except (SyntaxError, ValueError):
+            continue
+        if len(relative.parts) >= 3 and relative.parts[1] == "p":
+            return True
+    return False
+
+
 def sarif_report(source: Path, identity: str, diagnostics: list[dict[str, Any]]) -> dict[str, Any]:
     results = []
     for diagnostic in diagnostics:
@@ -319,13 +379,33 @@ def report(
     )
     diagnostics = []
     for stage in stages:
-        if stage["log"]:
+        if stage["log"] and stage["stage"] != "prepare":
             diagnostics.extend(diagnostics_from_log(
                 (output / stage["log"]).read_text(encoding="utf-8"), source, stage["stage"],
             ))
     outcomes = {name: result["outcome"] for name, result in step_results.items()}
     failed = next((stage["stage"] for stage in stages if stage["status"] == "failure"), None)
     failed = failed or next((name for name, outcome in outcomes.items() if outcome == "failure"), None)
+    provider_report = output / "provider-failure.log"
+    prepare_failed = any(stage["stage"] == "prepare" and stage["status"] == "failure" for stage in stages)
+    provider = None
+    provider_text = ""
+    if prepare_failed and outcomes.get("prepare") == "failure" and provider_report.is_file():
+        provider_text = provider_report.read_text(encoding="utf-8", errors="replace")
+        provider = provider_failure(provider_text)
+    home = os.environ.get("CONAN_HOME")
+    cache_match = (
+        CACHE_MISMATCH.search(provider_text)
+        if home and Path(home).is_absolute() and Path(home).is_dir() else None
+    )
+    cache_reference = cache_match.group(1) if cache_match else None
+    cache_integrity = (
+        "confirmed_failure" if cache_reference
+        else "suspected_missing_file"
+        if home and Path(home).is_absolute() and Path(home).is_dir()
+        and missing_cached_package_file(provider_text, Path(home))
+        else None
+    )
     complete = any(stage["stage"] == "native-command" or stage["stage"].startswith("test-") for stage in stages)
     status = "success" if (
         job_status == "success" and complete and not failed
@@ -345,6 +425,14 @@ def report(
         "revision": os.environ.get("GITHUB_SHA"), "status": status,
         "job_status_at_report": job_status, "failed_stage": failed,
         "workflow_steps": outcomes, "stages": stages, "diagnostics": diagnostics,
+        "failure_details": (
+            {
+                "category": failure_category(failed, provider, provider_text),
+                "provider_diagnostic": provider,
+                "cache_integrity": cache_integrity,
+            }
+            if failed else None
+        ),
         "first_party": first_party,
         "reproduction": {
             "environment": {"CPPYTHON_IDENTITY": identity} if cmake_lane else {},
@@ -363,6 +451,16 @@ def report(
     lines = [f"### Native result: {identity}", f"- Status: **{status}**", f"- Toolchain: `{toolchain}`"]
     if failed:
         lines.append(f"- Failed stage: `{failed}`")
+        lines.append(f"- Failure category: `{failure_category(failed, provider, provider_text)}`")
+    if provider:
+        lines.append(f"- First provider error: `{provider['code']}`")
+        if "executable" in provider:
+            lines.append(f"- Failing subprocess executable: `{provider['executable']}` (arguments omitted)")
+    if cache_reference:
+        lines.append("- A package integrity check reported a manifest mismatch.")
+        lines.append(f"- With the same `CONAN_HOME`, check it: `pdm run conan cache check-integrity '{cache_reference}'`")
+    elif cache_integrity == "suspected_missing_file":
+        lines.append("- A package file appears to be missing from the Conan cache; integrity has not been verified.")
     lines += ["", "| Stage | Result | Seconds |", "| --- | --- | ---: |"]
     lines += [f"| {stage['stage']} | {stage['status']} | {stage['duration_seconds']} |" for stage in stages]
     if first_party:
@@ -379,8 +477,7 @@ def report(
             for item in diagnostics[:10]
         ]
         lines.append("```")
-    provider_report = output / "provider-failure.log"
-    if outcomes.get("prepare") != "failure":
+    if not prepare_failed or outcomes.get("prepare") != "failure":
         provider_report.unlink(missing_ok=True)
     elif provider_report.is_file():
         lines += ["", "Sanitized provider failure output is in `provider-failure.log`."]

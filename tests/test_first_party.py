@@ -87,6 +87,23 @@ class PinsTests(TemporaryDirectory):
         self.assertIn("pins no first-party packages", output.getvalue())
         self.assertFalse((self.root / "checkouts").exists())
 
+    def test_transitive_pin_closure_and_commit_notices(self):
+        parent = {"name": "alpha", "repository": "owner/alpha", "commit": COMMIT}
+        child = {"name": "beta", "repository": "owner/beta", "commit": "f" * 40}
+        checkouts = self.root / "checkouts"
+        path = checkouts / "alpha" / "tool" / "first-party.toml"
+        path.parent.mkdir(parents=True)
+        path.write_text("version = 1\n" + package("beta", "owner/beta", COMMIT), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "alpha .* requires beta.*no pin"):
+            first_party.validate_closure([parent], checkouts)
+        with self.assertRaisesRegex(ValueError, "alpha .* requires beta.*caller pins owner/other"):
+            first_party.validate_closure([parent, dict(child, repository="owner/other")], checkouts)
+        notices = first_party.validate_closure([parent, child], checkouts)
+        self.assertEqual(len(notices), 1)
+        self.assertIn(COMMIT, notices[0])
+        self.assertIn("f" * 40, notices[0])
+        self.assertEqual(first_party.validate_closure([parent, dict(child, commit=COMMIT)], checkouts), [])
+
 
 @unittest.skipUnless(shutil.which("git"), "Git is required")
 class RepositoryTests(TemporaryDirectory):
@@ -114,6 +131,7 @@ class RepositoryTests(TemporaryDirectory):
             self.git(repository, "config", "uploadpack.allowAnySHA1InWant", "true")
             self.remotes[f"owner/{name}"] = repository.as_uri()
         for file, text in files.items():
+            (repository / file).parent.mkdir(parents=True, exist_ok=True)
             (repository / file).write_text(text, encoding="utf-8")
         self.git(repository, "add", "--all")
         self.git(repository, "commit", "--quiet", "--message", "change")
@@ -146,6 +164,19 @@ class FetchTests(RepositoryTests):
         pin = dict(self.commit("alpha", {"value.txt": "pinned\n"}), commit=COMMIT)
         with self.assertRaisesRegex(ValueError, f"Cannot fetch alpha at {COMMIT} from owner/alpha"):
             first_party.fetch(pin, self.root / "checkouts" / "alpha")
+
+    def test_closure_uses_the_exact_checked_out_dependency_declarations(self):
+        beta = self.commit("beta", {"value.txt": "old\n"})
+        alpha = self.commit(
+            "alpha", {"tool/first-party.toml": "version = 1\n" + package("beta", beta["repository"], beta["commit"])}
+        )
+        newer = self.commit("beta", {"value.txt": "new\n"})
+        notices = first_party.fetch_and_validate([alpha, newer], self.root / "checkouts")
+        self.assertEqual(len(notices), 1)
+        self.assertIn(beta["commit"], notices[0])
+        self.assertIn(newer["commit"], notices[0])
+        with self.assertRaisesRegex(ValueError, "alpha .* requires beta.*no pin"):
+            first_party.fetch_and_validate([alpha], self.root / "other-checkouts")
 
 
 @unittest.skipUnless(shutil.which("conan"), "Conan 2 is required")

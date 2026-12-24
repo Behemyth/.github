@@ -156,6 +156,97 @@ class NativeCheckTests(TemporaryProject):
             )
         self.assertFalse(report.exists())
 
+    def test_preparation_surfaces_first_safe_provider_error_without_source_annotations(self):
+        self.output.mkdir(parents=True)
+        (self.output / "provider-failure.log").write_text(
+            'Command: pdm prepare SECRET_OUTER\n'
+            'FAILED: object\n'
+            '"C:\\\\tools\\\\armasm64.exe" --token SECRET_ARGUMENT file.asm\n'
+            'file.asm(28) : error A2230: SECRET_MESSAGE\n'
+            'file.asm(31) : error A2034: secondary\n', encoding="utf-8",
+        )
+        (self.output / "prepare.log").write_text("private.cpp:7:2: error: SECRET_LOG\n", encoding="utf-8")
+        native_check.save_stage(self.output, "prepare", ["pdm", "run", "prepare"], "failure", started=0, returncode=1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = native_check.report(
+                self.source, self.output, "probe", "msvc", "failure",
+                {"prepare": {"outcome": "failure"}}, cmake_presets=["debug"],
+            )
+        self.assertEqual(result["failure_details"], {
+            "category": "dependency_build",
+            "provider_diagnostic": {"code": "A2230", "executable": "armasm64"},
+            "cache_integrity": None,
+        })
+        self.assertEqual(result["diagnostics"], [])
+        summary = (self.output / "summary.md").read_text()
+        self.assertIn("A2230", summary)
+        self.assertIn("armasm64", summary)
+        self.assertNotIn("A2034", summary)
+        self.assertNotIn("SECRET_", summary)
+        self.assertNotIn("SECRET_", json.dumps(result))
+
+    def test_failure_classification_does_not_infer_a_cause_from_generic_errors(self):
+        self.assertEqual(native_check.failure_category("prepare", None), "unknown")
+        self.assertEqual(native_check.failure_category("configure-debug", None), "project_configure")
+        self.assertEqual(native_check.failure_category("build-debug", None), "project_build")
+        self.assertEqual(native_check.failure_category("test-debug", None), "project_test")
+        self.assertEqual(native_check.failure_category(
+            "prepare", None, "ERROR: Package 'missing/1.0' not resolved: No remote defined."
+        ), "dependency_acquisition")
+
+    def test_confirmed_integrity_guidance_requires_exact_package_and_cache_context(self):
+        reference = f"probe/1.0#{'a' * 32}:{'b' * 40}#{'c' * 32}"
+        text = f"{reference}: ERROR: \nManifest mismatch\n    Folder: /private/cache\n"
+        self.assertEqual(native_check.CACHE_MISMATCH.search(text).group(1), reference)
+        self.output.mkdir(parents=True)
+        (self.output / "provider-failure.log").write_text(text, encoding="utf-8")
+        (self.output / "prepare.log").write_text("", encoding="utf-8")
+        native_check.save_stage(self.output, "prepare", ["prepare"], "failure", started=0, returncode=1)
+        (self.source / "conan-home").mkdir()
+        with patch.dict(os.environ, {"CONAN_HOME": str(self.source / "conan-home")}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = native_check.report(
+                    self.source, self.output, "probe", "msvc", "failure",
+                    {"prepare": {"outcome": "failure"}},
+                )
+            self.assertEqual(result["failure_details"]["cache_integrity"], "confirmed_failure")
+            self.assertIn(f"conan cache check-integrity '{reference}'", (self.output / "summary.md").read_text())
+        with patch.dict(os.environ, {"CONAN_HOME": "relative"}), contextlib.redirect_stdout(io.StringIO()):
+            result = native_check.report(
+                self.source, self.output, "probe", "msvc", "failure", {"prepare": {"outcome": "failure"}},
+            )
+        self.assertIsNone(result["failure_details"]["cache_integrity"])
+        self.assertNotIn("cache check-integrity", (self.output / "summary.md").read_text())
+        self.assertIsNone(native_check.CACHE_MISMATCH.search("project/input.txt: No such file or directory"))
+
+    def test_missing_cached_package_file_is_suspected_not_confirmed(self):
+        home = self.source / "conan-home"
+        home.mkdir()
+        missing = home / "p" / "b" / "probe123" / "p" / "payload.txt"
+        text = f"FileNotFoundError: [Errno 2] No such file or directory: {str(missing)!r}\n"
+        self.output.mkdir(parents=True)
+        (self.output / "provider-failure.log").write_text(text, encoding="utf-8")
+        (self.output / "prepare.log").write_text("", encoding="utf-8")
+        native_check.save_stage(self.output, "prepare", ["prepare"], "failure", started=0, returncode=1)
+        with patch.dict(os.environ, {"CONAN_HOME": str(home)}), contextlib.redirect_stdout(io.StringIO()):
+            result = native_check.report(
+                self.source, self.output, "probe", "msvc", "failure", {"prepare": {"outcome": "failure"}},
+            )
+        self.assertEqual(result["failure_details"]["cache_integrity"], "suspected_missing_file")
+        summary = (self.output / "summary.md").read_text()
+        self.assertIn("appears to be missing", summary)
+        self.assertNotIn("check-integrity", summary)
+
+        for path in (self.source / "input.txt", home / "p" / "b" / "probe123" / "b" / "source.txt"):
+            (self.output / "provider-failure.log").write_text(
+                f"FileNotFoundError: [Errno 2] No such file or directory: {str(path)!r}\n", encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"CONAN_HOME": str(home)}), contextlib.redirect_stdout(io.StringIO()):
+                result = native_check.report(
+                    self.source, self.output, "probe", "msvc", "failure", {"prepare": {"outcome": "failure"}},
+                )
+            self.assertIsNone(result["failure_details"]["cache_integrity"])
+
     def test_build_failure_reproduction_includes_preparation_prerequisite(self):
         with contextlib.redirect_stdout(io.StringIO()):
             native_check.run_stage(

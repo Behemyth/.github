@@ -82,15 +82,46 @@ def fetch(pin: dict[str, str], destination: Path) -> None:
         raise ValueError(f"{pin['name']}: fetched {head}, not the pinned {pin['commit']}")
 
 
+def validate_closure(pins: list[dict[str, str]], checkouts: Path) -> list[str]:
+    """Check transitive declarations against the caller's exact pinned checkouts."""
+    by_name = {pin["name"]: pin for pin in pins}
+    notices = []
+    for parent in pins:
+        path = checkouts / parent["name"] / "tool" / "first-party.toml"
+        if not path.is_file():
+            continue
+        for dependency in load_pins(path, parent["repository"]):
+            selected = by_name.get(dependency["name"])
+            context = f"{parent['name']} ({parent['repository']}) requires {dependency['name']}"
+            if selected is None:
+                raise ValueError(f"{context} from {dependency['repository']}, but the caller has no pin for it")
+            if selected["repository"].casefold() != dependency["repository"].casefold():
+                raise ValueError(
+                    f"{context} from {dependency['repository']}, but the caller pins {selected['repository']}"
+                )
+            if selected["commit"] != dependency["commit"]:
+                notices.append(
+                    f"{context} at {dependency['commit']}; caller selects {selected['commit']} for review"
+                )
+    return notices
+
+
+def fetch_and_validate(pins: list[dict[str, str]], checkouts: Path) -> list[str]:
+    for pin in pins:
+        fetch(pin, checkouts / pin["name"])
+    return validate_closure(pins, checkouts)
+
+
 def export(pins: list[dict[str, str]], checkouts: Path, output: Path) -> list[dict[str, str]]:
     """Export every pinned recipe and record what the lane will resolve."""
     conan = shutil.which("conan")
     if conan is None:
         raise ValueError("Conan is not on PATH; run the export inside the project's environment")
+    for notice in fetch_and_validate(pins, checkouts):
+        print(f"Pin review: {notice}", flush=True)
     evidence = []
     for pin in pins:
         checkout = checkouts / pin["name"]
-        fetch(pin, checkout)
         if not (checkout / "conanfile.py").is_file():
             raise ValueError(f"{pin['repository']} at {pin['commit']} has no conanfile.py")
         result = subprocess.run(
@@ -129,10 +160,12 @@ def main() -> None:
         export(load_pins(args.pins), args.checkouts, args.output)
         return
     pins = load_pins(args.pins, args.repository)
+    notices = fetch_and_validate(pins, args.checkouts)
     lines = ["### First-party pins", "", "| Package | Repository | Commit |", "| --- | --- | --- |"]
     for pin in pins:
-        fetch(pin, args.checkouts / pin["name"])
         lines.append(f"| {pin['name']} | {pin['repository']} | `{pin['commit']}` |")
+    if notices:
+        lines += ["", "Pin differences for review:", *[f"- {notice}" for notice in notices]]
     summary = "\n".join(lines) + "\n"
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(path).open("a", encoding="utf-8") as handle:
